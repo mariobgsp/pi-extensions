@@ -13,7 +13,15 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
-import type { ExtensionAPI, ExtensionContext, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
+import type {
+	ExtensionAPI,
+	ExtensionContext,
+	ExtensionUIContext,
+	Theme,
+	ToolResultEventResult,
+} from "@earendil-works/pi-coding-agent";
+import type { TUI } from "@earendil-works/pi-tui";
+import { truncateToWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
 	absolutePath,
@@ -24,6 +32,7 @@ import {
 	nearestInstructionFile,
 	normalizeTodos,
 	planInstruction,
+	type TodoItem,
 	type TodoStatus,
 } from "./dsh-accuracy/lib.ts";
 
@@ -80,6 +89,129 @@ export default function dshAccuracy(pi: ExtensionAPI): void {
 	let injectedBytes = 0;
 	let timeText = "";
 	let timeAt = 0;
+	let currentTodos: TodoItem[] = [];
+	// Persistent overlay state (rpiv-todo pattern): register the widget once,
+	// render from live state on every frame, poke TUI to re-render on updates.
+	const WIDGET_KEY = "todo";
+	const MAX_WIDGET_LINES = 12;
+	let uiCtx: ExtensionUIContext | undefined;
+	let widgetRegistered = false;
+	let tui: TUI | undefined;
+	let collapsed = false;
+
+	/** Strip control characters the model may have smuggled into a todo line. */
+	const sanitize = (text: string): string => text.replace(/[\x00-\x1F\x7F]/g, "");
+
+	const todoGlyph = (status: TodoStatus, theme: Theme): string => {
+		if (status === "completed") return theme.fg("success", "\u2713");
+		if (status === "in_progress") return theme.fg("warning", "\u25D0");
+		return theme.fg("dim", "\u25CB");
+	};
+
+	const renderTodoWidget = (theme: Theme, width: number): string[] => {
+		if (currentTodos.length === 0) return [];
+		const truncate = (line: string): string => truncateToWidth(line, width, "\u2026");
+		const done = currentTodos.filter((t) => t.status === "completed").length;
+		const hasActive = currentTodos.some((t) => t.status === "in_progress");
+		const headingColor = hasActive ? "accent" : "dim";
+		const heading = truncate(`${theme.fg(headingColor, hasActive ? "\u25CF" : "\u25CB")} ${theme.fg(headingColor, `Todos (${done}/${currentTodos.length})`)}`);
+		if (collapsed) {
+			return [heading, truncate(`${theme.fg("dim", "\u2514\u2500")} ${theme.fg("dim", "ctrl+shift+t to expand")}`), ""];
+		}
+		const lines: string[] = [heading];
+		// Pi's tool-output expansion mode also expands this live widget.
+		const expanded = (uiCtx as { getToolsExpanded?: () => boolean } | undefined)?.getToolsExpanded?.() === true;
+		const budget = expanded ? currentTodos.length : MAX_WIDGET_LINES - 1;
+		const visible = currentTodos.slice(0, budget);
+		for (const item of visible) {
+			let subject = theme.fg(item.status === "completed" ? "muted" : "text", sanitize(item.content));
+			if (item.status === "completed") subject = theme.strikethrough(subject);
+			lines.push(truncate(`${theme.fg("dim", "\u251C\u2500")} ${todoGlyph(item.status, theme)} ${subject}`));
+		}
+		const hidden = currentTodos.length - visible.length;
+		if (hidden > 0) lines.push(truncate(`${theme.fg("dim", "\u2514\u2500")} ${theme.fg("dim", `+${hidden} more`)}`));
+		else lines[lines.length - 1] = (lines[lines.length - 1] as string).replace("\u251C\u2500", "\u2514\u2500");
+		lines.push(""); // breathing room above the editor box
+		return lines;
+	};
+
+	/** Register-once + requestRender refresh; auto-hide when the list is empty. */
+	const updateTodoPanel = (): void => {
+		if (!uiCtx) return;
+		if (currentTodos.length === 0) {
+			if (widgetRegistered) {
+				uiCtx.setWidget(WIDGET_KEY, undefined);
+				uiCtx.setStatus(WIDGET_KEY, undefined);
+				widgetRegistered = false;
+				tui = undefined;
+			}
+			return;
+		}
+		const done = currentTodos.filter((t) => t.status === "completed").length;
+		uiCtx.setStatus(WIDGET_KEY, `📋 ${done}/${currentTodos.length}`);
+		if (!widgetRegistered) {
+			uiCtx.setWidget(
+				WIDGET_KEY,
+				(nextTui, factoryTheme) => {
+					tui = nextTui;
+					return {
+						render: (width: number) => renderTodoWidget(uiCtx?.theme ?? factoryTheme, width),
+						invalidate: () => {},
+					};
+				},
+				{ placement: "aboveEditor" },
+			);
+			widgetRegistered = true;
+		} else {
+			tui?.requestRender();
+		}
+	};
+
+	const disposeTodoPanel = (): void => {
+		if (uiCtx && widgetRegistered) {
+			uiCtx.setWidget(WIDGET_KEY, undefined);
+			uiCtx.setStatus(WIDGET_KEY, undefined);
+		}
+		widgetRegistered = false;
+		tui = undefined;
+		uiCtx = undefined;
+		collapsed = false;
+	};
+
+	/** Last todo_write snapshot on the current branch; branch-aware so forks show their own list. */
+	const restoreTodos = (ctx: ExtensionContext): void => {
+		currentTodos = [];
+		const branch = ctx.sessionManager.getBranch();
+		for (let index = branch.length - 1; index >= 0; index -= 1) {
+			const entry = branch[index];
+			if (entry === undefined || entry.type !== "message") continue;
+			const message = entry.message as { role?: unknown; toolName?: unknown; details?: unknown };
+			if (message.role !== "toolResult" || message.toolName !== "todo_write") continue;
+			const details = message.details as { todos?: unknown } | undefined;
+			if (!Array.isArray(details?.todos)) continue;
+			const valid = (details as { todos: unknown[] }).todos.filter(
+				(t): t is TodoItem =>
+					typeof t === "object" &&
+					t !== null &&
+					typeof (t as TodoItem).content === "string" &&
+					["pending", "in_progress", "completed"].includes((t as TodoItem).status),
+			);
+			currentTodos = valid;
+			break;
+		}
+		updateTodoPanel();
+	};
+
+	/** Bind the foreground UI ctx, then replay the branch into the overlay. */
+	const bindTodoPanel = (ctx: ExtensionContext): void => {
+		if (!ctx.hasUI) return;
+		if (ctx.ui !== uiCtx) {
+			uiCtx = ctx.ui;
+			widgetRegistered = false;
+			tui = undefined;
+		}
+		restoreTodos(ctx);
+	};
 
 	const reset = (): void => {
 		observed.clear();
@@ -88,6 +220,7 @@ export default function dshAccuracy(pi: ExtensionAPI): void {
 		injectedBytes = 0;
 		timeText = "";
 		timeAt = 0;
+		currentTodos = [];
 	};
 
 	const restore = (ctx: ExtensionContext): void => {
@@ -116,8 +249,40 @@ export default function dshAccuracy(pi: ExtensionAPI): void {
 		}
 	};
 
-	pi.on("session_start", (_event, ctx) => restore(ctx));
-	pi.on("session_shutdown", reset);
+	pi.registerShortcut("ctrl+shift+t", {
+		description: "Collapse or expand the todo overlay",
+		handler: (ctx) => {
+			if (!ctx.hasUI || !widgetRegistered) return;
+			collapsed = !collapsed;
+			tui?.requestRender(true);
+		},
+	});
+
+	pi.on("session_start", (_event, ctx) => {
+		restore(ctx);
+		bindTodoPanel(ctx);
+	});
+	pi.on("session_tree", (_event, ctx) => bindTodoPanel(ctx));
+	pi.on("session_shutdown", () => {
+		disposeTodoPanel();
+		reset();
+	});
+
+	// Keep the panel live as the model rewrites the list. Renders from
+	// currentTodos at frame time; the event only carries the new snapshot.
+	pi.on("tool_result", (event, ctx) => {
+		if (event.toolName !== "todo_write" || event.isError) return undefined;
+		const details = event.details as { todos?: unknown } | undefined;
+		if (!Array.isArray(details?.todos)) return undefined;
+		currentTodos = details.todos as TodoItem[];
+		if (ctx.hasUI && ctx.ui !== uiCtx) {
+			uiCtx = ctx.ui;
+			widgetRegistered = false;
+			tui = undefined;
+		}
+		updateTodoPanel();
+		return undefined;
+	});
 
 	// Read-before-edit: an existing file must be observed in this session.
 	pi.on("tool_call", (event, ctx) => {

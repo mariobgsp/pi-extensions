@@ -1,5 +1,6 @@
 ---
 name: answer-me-with-html
+disable-model-invocation: true
 argument-hint: "[config [key value] | clean | update]"
 description: >-
   Turns an answer into a one-page visual HTML explainer: the model writes a short Markdown draft and
